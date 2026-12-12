@@ -1,0 +1,863 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Copper Cisterns — a maze of pipes, cogs and sluice gates</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #07242c; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center;
+         font-family: "Trebuchet MS", Verdana, system-ui, sans-serif; }
+  canvas { width: min(100vw, calc(100vh * 16 / 9)); height: auto; display: block;
+           box-shadow: 0 18px 60px rgba(0,0,0,.55); cursor: pointer; }
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="720" aria-label="The Copper Cisterns maze game"></canvas>
+<script>
+"use strict";
+/* ================================================================
+   THE COPPER CISTERNS
+   You are Pip, a little brass keeper-bot in a sunken aqueduct of
+   verdigris pipes. Every gallery is a maze. Find the brass key,
+   gather pressure cogs, mind the steam vents and the rust mites,
+   unlock the sluice gate and reach the glowing EXIT.
+   Five galleries, each larger and meaner than the last.
+   ================================================================ */
+
+// ---------- layout (one 1280x720 stage, scaled by CSS) ----------
+const W = 1280, H = 720;
+const BOARD = { x: 32, y: 92, w: 832, h: 556 };        // the maze panel
+const PANEL = { x: 888, y: 92, w: 360, h: 556 };       // chart + objective panel
+const MAPBOX = { x: 912, y: 150, w: 312, h: 216 };     // minimap inside the panel
+const COL = {
+  deep: "#07242c", deep2: "#0b3540", panel: "#0e3d47", panelEdge: "#2a7f76",
+  ink: "#f4ead2", dim: "#b9d6cf", brass: "#e8a93d", brassHi: "#ffd97a",
+  copper: "#c96f3b", verdigris: "#1e7d6c", verdigrisHi: "#35a58c",
+  verdigrisLo: "#14594c", floorA: "#ecd9ab", floorB: "#e0c992",
+  exit: "#ffb62e", danger: "#e4572e", mite: "#8e3b2f", water: "#3fa7a0"
+};
+
+// ---------- the five galleries ----------
+const LEVELS = [
+  { name: "1 · The Intake Gallery",   cols: 21, rows: 13, mites: 1, cogs: 6,  vents: 3, miteSpeed: 1.55 },
+  { name: "2 · The Valve Terraces",   cols: 25, rows: 15, mites: 2, cogs: 7,  vents: 4, miteSpeed: 1.75 },
+  { name: "3 · The Verdigris Deep",   cols: 29, rows: 17, mites: 2, cogs: 8,  vents: 5, miteSpeed: 1.95 },
+  { name: "4 · The Sluiceworks",      cols: 33, rows: 19, mites: 3, cogs: 9,  vents: 6, miteSpeed: 2.10 },
+  { name: "5 · Heart of the Aqueduct", cols: 37, rows: 21, mites: 3, cogs: 10, vents: 7, miteSpeed: 2.25 }
+];
+
+// ---------- deterministic random (same seed, same maze) ----------
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function shuffle(list, rng) {
+  for (let i = list.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const tmp = list[i]; list[i] = list[j]; list[j] = tmp;
+  }
+  return list;
+}
+const keyOf = (x, y) => x + "," + y;
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+// ---------- maze generation: recursive backtracker + a few loops ----------
+function generateMaze(cols, rows, rng) {
+  const wall = [];
+  for (let y = 0; y < rows; y++) wall.push(new Array(cols).fill(true));
+  const stack = [[1, 1]];
+  wall[1][1] = false;
+  const dirs = [[2, 0], [-2, 0], [0, 2], [0, -2]];
+  while (stack.length) {
+    const [cx, cy] = stack[stack.length - 1];
+    const options = dirs.filter(([dx, dy]) => {
+      const nx = cx + dx, ny = cy + dy;
+      return nx > 0 && ny > 0 && nx < cols - 1 && ny < rows - 1 && wall[ny][nx];
+    });
+    if (!options.length) { stack.pop(); continue; }
+    const [dx, dy] = options[Math.floor(rng() * options.length)];
+    wall[cy + dy / 2][cx + dx / 2] = false;
+    wall[cy + dy][cx + dx] = false;
+    stack.push([cx + dx, cy + dy]);
+  }
+  // Knock out a few interior walls so the gallery has loops to escape through.
+  let loops = Math.floor(cols * rows / 55);
+  while (loops > 0) {
+    const x = 1 + Math.floor(rng() * (cols - 2));
+    const y = 1 + Math.floor(rng() * (rows - 2));
+    if (wall[y][x] && ((wall[y][x - 1] !== wall[y][x + 1]) || (wall[y - 1][x] !== wall[y + 1][x]))) {
+      wall[y][x] = false; loops--;
+    }
+  }
+  return wall;
+}
+
+// ---------- pathfinding (breadth-first over floor cells) ----------
+function bfs(wall, cols, rows, sx, sy) {
+  const dist = new Map([[keyOf(sx, sy), 0]]);
+  const prev = new Map();
+  const queue = [[sx, sy]];
+  for (let head = 0; head < queue.length; head++) {
+    const [x, y] = queue[head];
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = x + dx, ny = y + dy, k = keyOf(nx, ny);
+      if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+      if (wall[ny][nx] || dist.has(k)) continue;
+      dist.set(k, dist.get(keyOf(x, y)) + 1);
+      prev.set(k, [x, y]);
+      queue.push([nx, ny]);
+    }
+  }
+  return { dist, prev };
+}
+function pathTo(prev, sx, sy, tx, ty) {
+  if (sx === tx && sy === ty) return [[sx, sy]];
+  if (!prev.has(keyOf(tx, ty))) return null;
+  const path = [[tx, ty]];
+  let cur = [tx, ty];
+  while (!(cur[0] === sx && cur[1] === sy)) {
+    cur = prev.get(keyOf(cur[0], cur[1]));
+    path.push(cur);
+  }
+  return path.reverse();
+}
+
+// ---------- game state ----------
+const params = new URLSearchParams(location.search);
+const baseSeed = parseInt(params.get("seed") || "7", 10) || 7;
+const shotMode = params.get("shot") || "";
+const G = {
+  state: "title",            // title | playing | paused | levelclear | win | gameover
+  levelIndex: 0, runSeed: baseSeed,
+  wall: [], cols: 0, rows: 0, cell: 32, ox: 0, oy: 0,
+  player: { x: 1.5, y: 1.5, cx: 1, cy: 1, face: 1, hurtT: 0 },
+  exit: { x: 1, y: 1 }, key: null, hasKey: false,
+  cogs: [], vents: [], mites: [], particles: [],
+  explored: new Set(), clickPath: [], clickTarget: null, trail: [],
+  time: 0, steps: 0, score: 0, hearts: 3, cogsGot: 0, cogsTotal: 0,
+  levelTime: 0, totalTime: 0, totalSteps: 0, message: "", messageT: 0,
+  mapOpen: false, muted: false, tick: 0, ventCooldown: 0
+};
+
+function cellCenter(cx, cy) { return [G.ox + (cx + 0.5) * G.cell, G.oy + (cy + 0.5) * G.cell]; }
+function isWall(cx, cy) {
+  return cx < 0 || cy < 0 || cx >= G.cols || cy >= G.rows || G.wall[cy][cx];
+}
+function reveal(cx, cy, radius) {
+  for (let y = cy - radius; y <= cy + radius; y++)
+    for (let x = cx - radius; x <= cx + radius; x++)
+      if (x >= 0 && y >= 0 && x < G.cols && y < G.rows) G.explored.add(keyOf(x, y));
+}
+function say(text) { G.message = text; G.messageT = 3.2; }
+
+// ---------- building a gallery ----------
+function startLevel(index, keepScore) {
+  const spec = LEVELS[index];
+  G.levelIndex = index;
+  G.cols = spec.cols; G.rows = spec.rows;
+  const rng = mulberry32(G.runSeed * 100003 + index * 7919 + 17);
+  G.wall = generateMaze(spec.cols, spec.rows, rng);
+  G.cell = Math.floor(Math.min(BOARD.w / spec.cols, BOARD.h / spec.rows));
+  G.ox = BOARD.x + Math.floor((BOARD.w - G.cell * spec.cols) / 2);
+  G.oy = BOARD.y + Math.floor((BOARD.h - G.cell * spec.rows) / 2);
+
+  const { dist } = bfs(G.wall, spec.cols, spec.rows, 1, 1);
+  // The exit is the farthest reachable corner of the gallery.
+  let exit = [spec.cols - 2, spec.rows - 2], best = -1;
+  for (const [k, d] of dist) {
+    const [x, y] = k.split(",").map(Number);
+    if (d > best) { best = d; exit = [x, y]; }
+  }
+  G.exit = { x: exit[0], y: exit[1] };
+
+  // Scatter the brass key, cogs, vents and mite nests on floor cells,
+  // each a fair walk from the entrance and from each other.
+  const floors = [];
+  for (const [k, d] of dist) {
+    const [x, y] = k.split(",").map(Number);
+    if (d >= 6 && !(x === exit[0] && y === exit[1])) floors.push([x, y, d]);
+  }
+  shuffle(floors, rng);
+  const taken = new Set([keyOf(1, 1), keyOf(exit[0], exit[1])]);
+  const pick = (minDist, spread) => {
+    for (const [x, y, d] of floors) {
+      if (d < minDist || taken.has(keyOf(x, y))) continue;
+      let ok = true;
+      for (const t of taken) {
+        const [tx, ty] = t.split(",").map(Number);
+        if (Math.abs(tx - x) + Math.abs(ty - y) < spread) { ok = false; break; }
+      }
+      if (!ok) continue;
+      taken.add(keyOf(x, y));
+      return { x, y };
+    }
+    return null;
+  };
+  G.key = pick(Math.floor(best * 0.45), 5) || pick(8, 2);
+  G.hasKey = false;
+  G.cogs = [];
+  for (let i = 0; i < spec.cogs; i++) { const c = pick(4, 4); if (c) G.cogs.push({ ...c, got: false, spin: rng() * 6 }); }
+  G.vents = [];
+  for (let i = 0; i < spec.vents; i++) { const v = pick(7, 5); if (v) G.vents.push({ ...v, phase: rng() * 3 }); }
+  G.mites = [];
+  for (let i = 0; i < spec.mites; i++) {
+    const m = pick(Math.floor(best * 0.55), 6) || pick(10, 3);
+    if (m) G.mites.push({ x: m.x + 0.5, y: m.y + 0.5, cx: m.x, cy: m.y, path: [], repath: rng() * 0.5, wob: rng() * 6 });
+  }
+
+  G.player = { x: 1.5, y: 1.5, cx: 1, cy: 1, face: 1, hurtT: 0 };
+  G.explored = new Set();
+  reveal(1, 1, 2);
+  G.clickPath = []; G.clickTarget = null; G.particles = []; G.trail = [[1, 1]];
+  G.levelTime = 0; G.steps = 0; G.cogsGot = 0; G.cogsTotal = G.cogs.length;
+  G.ventCooldown = 0; G.mapOpen = false;
+  if (!keepScore) { G.score = 0; G.hearts = 3; G.totalTime = 0; G.totalSteps = 0; }
+  say("Find the brass key, then unlock the sluice EXIT.");
+}
+
+function newRun() {
+  G.runSeed = baseSeed + Math.floor(Math.random() * 0); // seeded runs stay reproducible
+  startLevel(0, false);
+  G.state = "playing";
+  beep(523, 0.09, "triangle"); beep(784, 0.12, "triangle", 0.09);
+}
+
+// ---------- sound: little WebAudio bleeps, no audio files ----------
+let audioCtx = null;
+function beep(freq, dur, type, delay) {
+  if (G.muted) return;
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const t0 = audioCtx.currentTime + (delay || 0);
+    const osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
+    osc.type = type || "sine"; osc.frequency.setValueAtTime(freq, t0);
+    gain.gain.setValueAtTime(0.12, t0);
+    gain.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    osc.connect(gain); gain.connect(audioCtx.destination);
+    osc.start(t0); osc.stop(t0 + dur + 0.02);
+  } catch (e) { /* sound is a garnish, never a blocker */ }
+}
+const sfx = {
+  cog() { beep(988, 0.08, "triangle"); beep(1319, 0.12, "triangle", 0.06); },
+  key() { [659, 880, 1175].forEach((f, i) => beep(f, 0.11, "triangle", i * 0.08)); },
+  hurt() { beep(196, 0.22, "sawtooth"); beep(147, 0.26, "sawtooth", 0.1); },
+  locked() { beep(233, 0.1, "square"); beep(233, 0.1, "square", 0.14); },
+  gate() { [392, 523, 659, 784].forEach((f, i) => beep(f, 0.16, "triangle", i * 0.1)); },
+  win() { [523, 659, 784, 1047, 1319].forEach((f, i) => beep(f, 0.22, "triangle", i * 0.13)); }
+};
+
+// ---------- input: keyboard steers, mouse clicks a route ----------
+const keysDown = new Set();
+addEventListener("keydown", (e) => {
+  const k = e.key.toLowerCase();
+  if (["arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(k)) e.preventDefault();
+  keysDown.add(k);
+  if (k === "enter" || k === " ") {
+    if (G.state === "title" || G.state === "win" || G.state === "gameover") newRun();
+    else if (G.state === "levelclear") nextLevel();
+  }
+  if (k === "p" || k === "escape") {
+    if (G.state === "playing") G.state = "paused";
+    else if (G.state === "paused") G.state = "playing";
+  }
+  if (k === "r" && (G.state === "playing" || G.state === "paused")) { startLevel(G.levelIndex, true); G.state = "playing"; }
+  if (k === "m") G.mapOpen = !G.mapOpen;
+  if (k === "n") { G.muted = !G.muted; say(G.muted ? "Sound off." : "Sound on."); }
+});
+addEventListener("keyup", (e) => keysDown.delete(e.key.toLowerCase()));
+
+const BUTTONS = [
+  { id: "pause", label: "❚❚ Pause (P)", x: 912, y: 584, w: 96, h: 40 },
+  { id: "mute", label: "♪ Sound (N)", x: 1020, y: 584, w: 96, h: 40 },
+  { id: "restart", label: "↺ Restart (R)", x: 1128, y: 584, w: 96, h: 40 }
+];
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+canvas.addEventListener("pointerdown", (e) => {
+  const r = canvas.getBoundingClientRect();
+  const mx = (e.clientX - r.left) * W / r.width;
+  const my = (e.clientY - r.top) * H / r.height;
+  if (G.state === "title" || G.state === "win" || G.state === "gameover") { newRun(); return; }
+  if (G.state === "levelclear") { nextLevel(); return; }
+  if (G.state === "paused") { G.state = "playing"; return; }
+  for (const b of BUTTONS) {
+    if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) {
+      if (b.id === "pause") G.state = "paused";
+      if (b.id === "mute") G.muted = !G.muted;
+      if (b.id === "restart") startLevel(G.levelIndex, true);
+      beep(660, 0.06, "triangle");
+      return;
+    }
+  }
+  // Click a floor cell and Pip plots a route there, dot by dot.
+  const cx = Math.floor((mx - G.ox) / G.cell), cy = Math.floor((my - G.oy) / G.cell);
+  if (cx >= 0 && cy >= 0 && cx < G.cols && cy < G.rows && !isWall(cx, cy)) {
+    const { prev } = bfs(G.wall, G.cols, G.rows, G.player.cx, G.player.cy);
+    const path = pathTo(prev, G.player.cx, G.player.cy, cx, cy);
+    if (path) { G.clickPath = path.slice(1); G.clickTarget = [cx, cy]; beep(740, 0.05, "sine"); }
+  }
+});
+
+function nextLevel() {
+  if (G.levelIndex + 1 >= LEVELS.length) { G.state = "win"; sfx.win(); burst(G.player.x, G.player.y, 60); return; }
+  startLevel(G.levelIndex + 1, true);
+  G.state = "playing";
+}
+
+// ---------- simulation ----------
+function burst(gx, gy, n) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, s = 0.6 + Math.random() * 2.2;
+    G.particles.push({ x: gx, y: gy, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 1,
+                       life: 0.7 + Math.random() * 0.7, hue: [COL.brassHi, COL.water, COL.ink][i % 3] });
+  }
+}
+function hurtPlayer(why) {
+  if (G.player.hurtT > 0) return;
+  G.hearts--; G.player.hurtT = 1.6; sfx.hurt();
+  burst(G.player.x, G.player.y, 18);
+  if (G.hearts <= 0) { G.state = "gameover"; say("Pip's boiler gave out."); }
+  else say(why + "  Hearts left: " + G.hearts + ".");
+}
+function moveWithCollision(ent, dx, dy, radius) {
+  const tryAxis = (nx, ny) => {
+    const cells = [
+      [Math.floor(nx - radius), Math.floor(ny - radius)], [Math.floor(nx + radius), Math.floor(ny - radius)],
+      [Math.floor(nx - radius), Math.floor(ny + radius)], [Math.floor(nx + radius), Math.floor(ny + radius)]
+    ];
+    for (const [cx, cy] of cells) {
+      if (!isWall(cx, cy)) continue;
+      const nearX = clamp(nx, cx, cx + 1), nearY = clamp(ny, cy, cy + 1);
+      if ((nx - nearX) ** 2 + (ny - nearY) ** 2 < radius * radius) return false;
+    }
+    return true;
+  };
+  if (tryAxis(ent.x + dx, ent.y)) ent.x += dx;
+  if (tryAxis(ent.x, ent.y + dy)) ent.y += dy;
+}
+
+function update(dt) {
+  G.tick += dt;
+  if (G.messageT > 0) G.messageT -= dt;
+  for (const p of G.particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 3.4 * dt; p.life -= dt; }
+  G.particles = G.particles.filter((p) => p.life > 0);
+  if (G.state !== "playing") return;
+  G.levelTime += dt; G.totalTime += dt;
+  if (G.player.hurtT > 0) G.player.hurtT -= dt;
+  if (G.ventCooldown > 0) G.ventCooldown -= dt;
+
+  // Steering: held keys win; otherwise follow the clicked route.
+  let dx = 0, dy = 0;
+  if (keysDown.has("a") || keysDown.has("arrowleft")) dx -= 1;
+  if (keysDown.has("d") || keysDown.has("arrowright")) dx += 1;
+  if (keysDown.has("w") || keysDown.has("arrowup")) dy -= 1;
+  if (keysDown.has("s") || keysDown.has("arrowdown")) dy += 1;
+  const speed = 4.6; // cells per second: brisk, and it answers at once
+  if (dx || dy) {
+    G.clickPath = []; G.clickTarget = null;
+    const len = Math.hypot(dx, dy);
+    moveWithCollision(G.player, dx / len * speed * dt, dy / len * speed * dt, 0.32);
+    if (dx) G.player.face = Math.sign(dx);
+  } else if (G.clickPath.length) {
+    const [tx, ty] = G.clickPath[0];
+    const gx = tx + 0.5 - G.player.x, gy = ty + 0.5 - G.player.y;
+    const d = Math.hypot(gx, gy);
+    if (d < 0.06) G.clickPath.shift();
+    else {
+      moveWithCollision(G.player, gx / d * speed * dt, gy / d * speed * dt, 0.32);
+      if (Math.abs(gx) > 0.05) G.player.face = Math.sign(gx);
+    }
+    if (!G.clickPath.length) G.clickTarget = null;
+  }
+
+  const cx = Math.floor(G.player.x), cy = Math.floor(G.player.y);
+  if (cx !== G.player.cx || cy !== G.player.cy) {
+    G.player.cx = cx; G.player.cy = cy;
+    G.steps++; G.totalSteps++;
+    reveal(cx, cy, 2);
+    G.trail.push([cx, cy]);
+    if (G.trail.length > 90) G.trail.shift();
+    beep(1180 + (G.steps % 2) * 160, 0.025, "sine");
+  }
+
+  // Pickups.
+  if (G.key && !G.hasKey && cx === G.key.x && cy === G.key.y) {
+    G.hasKey = true; G.score += 150; sfx.key(); burst(cx + 0.5, cy + 0.5, 22);
+    say("Brass key in hand — the sluice EXIT is open!");
+  }
+  for (const cog of G.cogs) {
+    if (!cog.got && cx === cog.x && cy === cog.y) {
+      cog.got = true; G.cogsGot++; G.score += 100; sfx.cog(); burst(cx + 0.5, cy + 0.5, 12);
+      say("Pressure cog " + G.cogsGot + " of " + G.cogsTotal + "  (+100)");
+    }
+  }
+  // Steam vents bite on their cycle.
+  for (const v of G.vents) {
+    const active = ((G.tick + v.phase) % 3) < 1.25;
+    if (active && cx === v.x && cy === v.y && G.ventCooldown <= 0) {
+      G.ventCooldown = 1.4; G.levelTime += 5; G.totalTime += 5;
+      hurtPlayer("Scalded by a steam vent! +5s.");
+    }
+  }
+  // The sluice gate itself.
+  if (cx === G.exit.x && cy === G.exit.y) {
+    if (!G.hasKey) {
+      if (G.ventCooldown <= 0) { G.ventCooldown = 1.2; sfx.locked(); say("The sluice is locked — fetch the brass key first."); }
+      G.player.x -= (G.player.x - (cx + 0.5)) * 0.4 + 0.02;
+    } else {
+      const bonus = Math.max(100, 900 - Math.floor(G.levelTime) * 4 - G.steps);
+      G.score += bonus; sfx.gate(); burst(cx + 0.5, cy + 0.5, 44);
+      G.state = G.levelIndex + 1 >= LEVELS.length ? "win" : "levelclear";
+      if (G.state === "win") sfx.win();
+      say("Gallery clear! Route bonus +" + bonus + ".");
+      return;
+    }
+  }
+
+  // Rust mites hunt by the shortest corridor, a step slower than Pip.
+  const spec = LEVELS[G.levelIndex];
+  for (const mite of G.mites) {
+    mite.repath -= dt;
+    if (mite.repath <= 0) {
+      mite.repath = 0.55;
+      const { prev } = bfs(G.wall, G.cols, G.rows, Math.floor(mite.x), Math.floor(mite.y));
+      const path = pathTo(prev, Math.floor(mite.x), Math.floor(mite.y), G.player.cx, G.player.cy);
+      mite.path = path ? path.slice(1) : [];
+    }
+    if (mite.path.length) {
+      const [tx, ty] = mite.path[0];
+      const gx = tx + 0.5 - mite.x, gy = ty + 0.5 - mite.y, d = Math.hypot(gx, gy);
+      if (d < 0.07) mite.path.shift();
+      else { mite.x += gx / d * spec.miteSpeed * dt; mite.y += gy / d * spec.miteSpeed * dt; }
+    }
+    mite.cx = Math.floor(mite.x); mite.cy = Math.floor(mite.y);
+    if (Math.hypot(mite.x - G.player.x, mite.y - G.player.y) < 0.55) hurtPlayer("A rust mite chewed Pip's plating!");
+  }
+}
+
+// ---------- drawing helpers ----------
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function text(str, x, y, size, colour, align, weight) {
+  ctx.fillStyle = colour;
+  ctx.font = (weight || "700") + " " + size + "px 'Trebuchet MS', Verdana, sans-serif";
+  ctx.textAlign = align || "left"; ctx.textBaseline = "middle";
+  ctx.fillText(str, x, y);
+}
+function fmtTime(s) {
+  s = Math.max(0, Math.floor(s));
+  return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0");
+}
+function drawCogShape(x, y, r, angle, colour) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(angle);
+  ctx.fillStyle = colour;
+  for (let i = 0; i < 8; i++) {
+    ctx.rotate(Math.PI / 4);
+    ctx.fillRect(-r * 0.22, -r * 1.18, r * 0.44, r * 0.5);
+  }
+  ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = COL.deep;
+  ctx.beginPath(); ctx.arc(0, 0, r * 0.42, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+function drawKeyShape(x, y, s) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(-0.6);
+  ctx.lineCap = "round";
+  // A dark under-stroke first, so the pale brass reads on cream stone.
+  for (const [colour, width] of [["#7a4a12", s * 0.34], [COL.brassHi, s * 0.2]]) {
+    ctx.strokeStyle = colour; ctx.lineWidth = width;
+    ctx.beginPath(); ctx.arc(-s * 0.55, 0, s * 0.42, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(-s * 0.15, 0); ctx.lineTo(s * 0.85, 0); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(s * 0.55, 0); ctx.lineTo(s * 0.55, s * 0.42); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(s * 0.85, 0); ctx.lineTo(s * 0.85, s * 0.55); ctx.stroke();
+  }
+  ctx.restore();
+}
+// ---------- the maze itself ----------
+function drawMaze() {
+  // panel + rivets
+  ctx.fillStyle = COL.panel; roundRect(BOARD.x - 6, BOARD.y - 6, BOARD.w + 12, BOARD.h + 12, 14); ctx.fill();
+  ctx.strokeStyle = COL.panelEdge; ctx.lineWidth = 2; ctx.stroke();
+  const c = G.cell;
+  for (let y = 0; y < G.rows; y++) {
+    for (let x = 0; x < G.cols; x++) {
+      const px = G.ox + x * c, py = G.oy + y * c;
+      if (G.wall[y][x]) {
+        ctx.fillStyle = (x + y) % 2 ? COL.verdigris : "#227f6d";
+        ctx.fillRect(px, py, c, c);
+        ctx.fillStyle = COL.verdigrisHi; ctx.fillRect(px, py, c, Math.max(3, c * 0.16));
+        ctx.fillStyle = COL.verdigrisLo; ctx.fillRect(px, py + c - Math.max(3, c * 0.14), c, Math.max(3, c * 0.14));
+        if (y + 1 < G.rows && !G.wall[y + 1][x]) { ctx.fillStyle = COL.copper; ctx.fillRect(px, py + c - 3, c, 3); }
+        ctx.fillStyle = "rgba(244,234,210,.5)";
+        ctx.beginPath(); ctx.arc(px + c * 0.5, py + c * 0.52, Math.max(1.6, c * 0.07), 0, Math.PI * 2); ctx.fill();
+      } else {
+        ctx.fillStyle = (x + y) % 2 ? COL.floorA : COL.floorB;
+        ctx.fillRect(px, py, c, c);
+        ctx.strokeStyle = "rgba(160,120,60,.25)"; ctx.lineWidth = 1;
+        ctx.strokeRect(px + 0.5, py + 0.5, c - 1, c - 1);
+      }
+    }
+  }
+  // entrance marker
+  const [sx, sy] = cellCenter(1, 1);
+  ctx.strokeStyle = COL.water; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(sx, sy, c * 0.36, 0, Math.PI * 2); ctx.stroke();
+  text("IN", sx, sy, Math.max(9, c * 0.3), "#17685c", "center", "800");
+
+  // steam vents
+  for (const v of G.vents) {
+    const [vx, vy] = cellCenter(v.x, v.y);
+    const active = ((G.tick + v.phase) % 3) < 1.25;
+    ctx.fillStyle = "#5b4a3a"; roundRect(vx - c * 0.34, vy - c * 0.2, c * 0.68, c * 0.4, 4); ctx.fill();
+    ctx.fillStyle = active ? COL.danger : "#8a7460";
+    for (let i = -1; i <= 1; i++) ctx.fillRect(vx + i * c * 0.2 - 2, vy - c * 0.14, 4, c * 0.28);
+    if (active) {
+      ctx.fillStyle = "rgba(255,255,255,.75)";
+      for (let i = 0; i < 3; i++) {
+        const rise = ((G.tick * 1.6 + i * 0.33 + v.phase) % 1);
+        ctx.beginPath();
+        ctx.arc(vx + Math.sin(i * 2.4 + G.tick * 3) * c * 0.14, vy - c * 0.25 - rise * c * 0.55,
+                c * (0.1 + rise * 0.14), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+  // cogs + key
+  for (const cog of G.cogs) {
+    if (cog.got) continue;
+    const [gx, gy] = cellCenter(cog.x, cog.y);
+    drawCogShape(gx, gy, c * 0.3, G.tick * 1.4 + cog.spin, COL.brass);
+  }
+  if (G.key && !G.hasKey) {
+    const [kx, ky] = cellCenter(G.key.x, G.key.y);
+    const bob = Math.sin(G.tick * 3) * c * 0.06;
+    ctx.fillStyle = "rgba(255,182,46,.35)";
+    ctx.beginPath(); ctx.arc(kx, ky + bob, c * 0.46, 0, Math.PI * 2); ctx.fill();
+    drawKeyShape(kx, ky + bob, c * 0.42);
+  }
+  // the sluice EXIT: a glowing amber gate, barred until the key turns
+  const [ex, ey] = cellCenter(G.exit.x, G.exit.y);
+  const pulse = 0.75 + Math.sin(G.tick * 4) * 0.25;
+  ctx.fillStyle = "rgba(255,182,46," + (0.35 * pulse) + ")";
+  ctx.beginPath(); ctx.arc(ex, ey, c * 0.85, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = COL.exit; roundRect(ex - c * 0.42, ey - c * 0.48, c * 0.84, c * 0.96, c * 0.2); ctx.fill();
+  ctx.fillStyle = "#7a4a12"; roundRect(ex - c * 0.3, ey - c * 0.36, c * 0.6, c * 0.72, c * 0.14); ctx.fill();
+  if (!G.hasKey) {
+    ctx.strokeStyle = COL.ink; ctx.lineWidth = Math.max(2.5, c * 0.09);
+    for (let i = -1; i <= 1; i++) {
+      ctx.beginPath(); ctx.moveTo(ex + i * c * 0.2, ey - c * 0.36); ctx.lineTo(ex + i * c * 0.2, ey + c * 0.36); ctx.stroke();
+    }
+  } else {
+    ctx.fillStyle = COL.brassHi;
+    ctx.beginPath(); ctx.moveTo(ex - c * 0.14, ey - c * 0.2); ctx.lineTo(ex + c * 0.2, ey); ctx.lineTo(ex - c * 0.14, ey + c * 0.2);
+    ctx.closePath(); ctx.fill();
+  }
+  text("EXIT", ex, ey - c * 0.72, Math.max(11, c * 0.42), COL.exit, "center", "900");
+
+  // Pip's own wet footprints: the last stretch of corridor walked, fading back
+  G.trail.forEach(([tx, ty], i) => {
+    const [fx, fy] = cellCenter(tx, ty);
+    ctx.fillStyle = "rgba(63,167,160," + (0.08 + 0.3 * i / Math.max(1, G.trail.length)) + ")";
+    ctx.beginPath(); ctx.arc(fx, fy, Math.max(2.5, c * 0.13), 0, Math.PI * 2); ctx.fill();
+  });
+  // clicked route, dotted
+  ctx.fillStyle = "rgba(23,104,92,.85)";
+  for (const [px, py] of G.clickPath) {
+    const [ccx, ccy] = cellCenter(px, py);
+    ctx.beginPath(); ctx.arc(ccx, ccy, Math.max(3, c * 0.11), 0, Math.PI * 2); ctx.fill();
+  }
+  if (G.clickTarget) {
+    const [tx, ty] = cellCenter(G.clickTarget[0], G.clickTarget[1]);
+    ctx.strokeStyle = "#17685c"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(tx, ty, c * 0.34, 0, Math.PI * 2); ctx.stroke();
+  }
+  // rust mites
+  for (const mite of G.mites) drawMite(mite);
+  // Pip the keeper-bot
+  drawPlayer();
+  // particles
+  for (const p of G.particles) {
+    ctx.globalAlpha = clamp(p.life, 0, 1);
+    ctx.fillStyle = p.hue;
+    ctx.beginPath(); ctx.arc(G.ox + p.x * c, G.oy + p.y * c, 3.4, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+function drawMite(mite) {
+  const c = G.cell, x = G.ox + mite.x * c, y = G.oy + mite.y * c;
+  const wob = Math.sin(G.tick * 9 + mite.wob) * c * 0.04;
+  ctx.strokeStyle = "#5e2a20"; ctx.lineWidth = Math.max(2, c * 0.07); ctx.lineCap = "round";
+  for (let i = -1; i <= 1; i++) {
+    ctx.beginPath(); ctx.moveTo(x - c * 0.2, y + i * c * 0.16);
+    ctx.lineTo(x - c * 0.42, y + i * c * 0.26 + wob); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x + c * 0.2, y + i * c * 0.16);
+    ctx.lineTo(x + c * 0.42, y + i * c * 0.26 - wob); ctx.stroke();
+  }
+  ctx.fillStyle = COL.mite;
+  ctx.beginPath(); ctx.ellipse(x, y, c * 0.34, c * 0.28, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#b8573f";
+  ctx.beginPath(); ctx.ellipse(x, y - c * 0.07, c * 0.24, c * 0.17, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#fff";
+  ctx.beginPath(); ctx.arc(x - c * 0.11, y - c * 0.08, c * 0.075, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + c * 0.11, y - c * 0.08, c * 0.075, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = COL.deep;
+  ctx.beginPath(); ctx.arc(x - c * 0.11, y - c * 0.08, c * 0.038, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + c * 0.11, y - c * 0.08, c * 0.038, 0, Math.PI * 2); ctx.fill();
+}
+function drawPlayer() {
+  const c = G.cell;
+  const x = G.ox + G.player.x * c, y = G.oy + G.player.y * c;
+  if (G.player.hurtT > 0 && Math.floor(G.tick * 10) % 2 === 0) ctx.globalAlpha = 0.45;
+  ctx.fillStyle = "rgba(7,36,44,.35)";
+  ctx.beginPath(); ctx.ellipse(x, y + c * 0.34, c * 0.3, c * 0.11, 0, 0, Math.PI * 2); ctx.fill();
+  // boiler body
+  const grad = ctx.createRadialGradient(x - c * 0.12, y - c * 0.16, c * 0.08, x, y, c * 0.42);
+  grad.addColorStop(0, COL.brassHi); grad.addColorStop(0.65, COL.brass); grad.addColorStop(1, COL.copper);
+  ctx.fillStyle = grad;
+  ctx.beginPath(); ctx.arc(x, y, c * 0.36, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "#7a4a12"; ctx.lineWidth = Math.max(2, c * 0.06); ctx.stroke();
+  // riveted belt + porthole eye that looks where Pip walks
+  ctx.strokeStyle = "rgba(122,74,18,.8)"; ctx.lineWidth = Math.max(2, c * 0.09);
+  ctx.beginPath(); ctx.arc(x, y, c * 0.27, 0.25, Math.PI - 0.25); ctx.stroke();
+  ctx.fillStyle = "#eaf7f2";
+  ctx.beginPath(); ctx.arc(x + G.player.face * c * 0.09, y - c * 0.1, c * 0.15, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = COL.deep;
+  ctx.beginPath(); ctx.arc(x + G.player.face * c * 0.15, y - c * 0.1, c * 0.07, 0, Math.PI * 2); ctx.fill();
+  // chimney puff
+  ctx.fillStyle = COL.copper; ctx.fillRect(x - c * 0.07, y - c * 0.52, c * 0.14, c * 0.2);
+  ctx.fillStyle = "rgba(255,255,255,.8)";
+  const puff = (G.tick * 0.9) % 1;
+  ctx.beginPath(); ctx.arc(x, y - c * (0.58 + puff * 0.3), c * (0.07 + puff * 0.09), 0, Math.PI * 2); ctx.fill();
+  ctx.globalAlpha = 1;
+}
+
+// ---------- chart (minimap) that fills as you explore ----------
+function drawChart(box, title) {
+  ctx.fillStyle = "#0a2f38"; roundRect(box.x, box.y, box.w, box.h, 10); ctx.fill();
+  ctx.strokeStyle = COL.panelEdge; ctx.lineWidth = 2; ctx.stroke();
+  const cw = box.w / G.cols, ch = box.h / G.rows, s = Math.min(cw, ch);
+  const ox = box.x + (box.w - s * G.cols) / 2, oy = box.y + (box.h - s * G.rows) / 2;
+  for (let y = 0; y < G.rows; y++) {
+    for (let x = 0; x < G.cols; x++) {
+      const seen = G.explored.has(keyOf(x, y));
+      if (!seen) ctx.fillStyle = "#102f38";
+      else ctx.fillStyle = G.wall[y][x] ? "#2a7f76" : "#ecd9ab";
+      ctx.fillRect(ox + x * s, oy + y * s, Math.ceil(s), Math.ceil(s));
+    }
+  }
+  const dot = (cx, cy, colour, r) => {
+    ctx.fillStyle = colour;
+    ctx.beginPath(); ctx.arc(ox + (cx + 0.5) * s, oy + (cy + 0.5) * s, r, 0, Math.PI * 2); ctx.fill();
+  };
+  // Holding the brass key also marks the sluice on the chart.
+  if (G.hasKey || G.explored.has(keyOf(G.exit.x, G.exit.y))) dot(G.exit.x, G.exit.y, COL.exit, Math.max(4, s * 0.55));
+  if (G.key && !G.hasKey && G.explored.has(keyOf(G.key.x, G.key.y))) dot(G.key.x, G.key.y, COL.brassHi, Math.max(3, s * 0.42));
+  for (const cog of G.cogs) if (!cog.got && G.explored.has(keyOf(cog.x, cog.y))) dot(cog.x, cog.y, COL.copper, Math.max(2, s * 0.3));
+  dot(G.player.cx, G.player.cy, "#ffffff", Math.max(4.5, s * 0.6));
+  dot(G.player.cx, G.player.cy, COL.brass, Math.max(3, s * 0.42));
+  if (title) text(title, box.x + box.w / 2, box.y - 16, 17, COL.brassHi, "center", "800");
+  const pct = Math.round(100 * G.explored.size / (G.cols * G.rows));
+  return pct;
+}
+
+// ---------- HUD, panel, overlays ----------
+function chip(x, label, value, w) {
+  ctx.fillStyle = COL.panel; roundRect(x, 18, w, 52, 10); ctx.fill();
+  ctx.strokeStyle = COL.panelEdge; ctx.lineWidth = 1.5; ctx.stroke();
+  text(label, x + w / 2, 33, 12, COL.dim, "center", "800");
+  text(value, x + w / 2, 55, 23, COL.ink, "center", "900");
+}
+function drawHud() {
+  text("THE COPPER CISTERNS", 34, 36, 30, COL.brassHi, "left", "900");
+  text(LEVELS[G.levelIndex].name, 34, 64, 16, COL.dim, "left", "700");
+  chip(560, "TIME", fmtTime(G.levelTime), 104);
+  chip(676, "STEPS", String(G.steps), 104);
+  chip(792, "SCORE", String(G.score), 104);
+  chip(908, "COGS", G.cogsGot + "/" + G.cogsTotal, 104);
+  chip(1024, "KEY", G.hasKey ? "YES ✓" : "—", 104);
+  // hearts
+  ctx.fillStyle = COL.panel; roundRect(1140, 18, 108, 52, 10); ctx.fill();
+  ctx.strokeStyle = COL.panelEdge; ctx.stroke();
+  text("HEARTS", 1194, 33, 12, COL.dim, "center", "800");
+  for (let i = 0; i < 3; i++) {
+    text("♥", 1168 + i * 27, 56, 24, i < G.hearts ? COL.danger : "#33565e", "center", "900");
+  }
+}
+function drawPanel() {
+  ctx.fillStyle = COL.panel; roundRect(PANEL.x, PANEL.y, PANEL.w, PANEL.h, 14); ctx.fill();
+  ctx.strokeStyle = COL.panelEdge; ctx.lineWidth = 2; ctx.stroke();
+  const pct = drawChart(MAPBOX, "CHART — fills as you explore");
+  text("Explored " + pct + "%   ·   M = big chart", 1068, 382, 16, COL.dim, "center", "700");
+  text("OBJECTIVE", 912, 416, 14, COL.dim, "left", "800");
+  const objective = G.hasKey
+    ? "Key turned! Reach the EXIT gate."
+    : "Find the brass key → unlock EXIT.";
+  text(objective, 912, 442, 18, COL.ink, "left", "800");
+  // A pressure gauge for the route: corridors still to walk, by the shortest way.
+  const goal = G.hasKey || !G.key ? G.exit : G.key;
+  const { dist } = bfs(G.wall, G.cols, G.rows, G.player.cx, G.player.cy);
+  const away = dist.get(keyOf(goal.x, goal.y));
+  text((G.hasKey ? "EXIT" : "Brass key") + " is " + (away === undefined ? "?" : away) +
+       " corridors away · cogs +100", 912, 470, 16, COL.brassHi, "left", "700");
+  text("Vents & mites cost a heart; wrong turns cost time.", 912, 492, 14, COL.dim, "left", "600");
+  // legend
+  const legend = [
+    [COL.brassHi, "brass key"], [COL.brass, "pressure cog"],
+    [COL.mite, "rust mite"], [COL.danger, "steam vent"]
+  ];
+  legend.forEach(([colour, label], i) => {
+    const lx = 912 + (i % 2) * 168, ly = 526 + Math.floor(i / 2) * 28;
+    ctx.fillStyle = colour; ctx.beginPath(); ctx.arc(lx + 8, ly, 7, 0, Math.PI * 2); ctx.fill();
+    text(label, lx + 24, ly, 15, COL.ink, "left", "600");
+  });
+  for (const b of BUTTONS) {
+    ctx.fillStyle = "#124a54"; roundRect(b.x, b.y, b.w, b.h, 9); ctx.fill();
+    ctx.strokeStyle = COL.panelEdge; ctx.lineWidth = 1.5; ctx.stroke();
+    const label = b.id === "mute" && G.muted ? "♪ Muted (N)" : b.label;
+    text(label, b.x + b.w / 2, b.y + b.h / 2, 13, COL.ink, "center", "800");
+  }
+}
+function drawBottomBar() {
+  ctx.fillStyle = "rgba(10,47,56,.92)"; roundRect(32, 664, 1216, 42, 10); ctx.fill();
+  ctx.strokeStyle = COL.panelEdge; ctx.lineWidth = 1.5; ctx.stroke();
+  const msg = G.messageT > 0 && G.message
+    ? G.message
+    : "WASD / arrows to walk · click a corridor to plot a route · M chart · P pause · R restart · N sound";
+  text(msg, 640, 686, 18, G.messageT > 0 ? COL.brassHi : COL.ink, "center", "700");
+}
+function overlayPanel(w, h, centreX) {
+  ctx.fillStyle = "rgba(4,26,32,.55)"; ctx.fillRect(0, 0, W, H);
+  const x = (centreX || W / 2) - w / 2, y = (H - h) / 2;
+  ctx.fillStyle = "#0d3a44"; roundRect(x, y, w, h, 18); ctx.fill();
+  ctx.strokeStyle = COL.brass; ctx.lineWidth = 3; ctx.stroke();
+  return [x, y];
+}
+function drawTitle() {
+  // The card sits left of centre so the gallery, Pip, the key and the
+  // glowing EXIT stay in view behind the title.
+  const [x, y] = overlayPanel(560, 430, 340);
+  drawCogShape(x + 280, y + 58, 28, G.tick * 0.8, COL.brass);
+  text("THE COPPER", x + 280, y + 122, 50, COL.brassHi, "center", "900");
+  text("CISTERNS", x + 280, y + 174, 50, COL.ink, "center", "900");
+  text("Five sunken galleries. One brass key in each.", x + 280, y + 220, 19, COL.dim, "center", "700");
+  text("Gather cogs, dodge steam and rust mites,", x + 280, y + 250, 19, COL.dim, "center", "700");
+  text("unlock the sluice and escape — timed, step by step.", x + 280, y + 280, 18, COL.dim, "center", "700");
+  ctx.fillStyle = COL.brass; roundRect(x + 140, y + 316, 280, 58, 12); ctx.fill();
+  text("▶  START  (Enter)", x + 280, y + 346, 25, "#3a2405", "center", "900");
+  text("WASD / arrows · click a corridor · M chart", x + 280, y + 402, 15, COL.dim, "center", "700");
+}
+function drawEndCard(title, lines, button) {
+  const [x, y] = overlayPanel(620, 440);
+  drawCogShape(x + 310, y + 58, 28, G.tick * 0.9, COL.brass);
+  text(title, x + 310, y + 122, 44, COL.brassHi, "center", "900");
+  lines.forEach((line, i) => text(line, x + 310, y + 178 + i * 36, 24, COL.ink, "center", "800"));
+  ctx.fillStyle = COL.brass; roundRect(x + 160, y + 340, 300, 58, 12); ctx.fill();
+  text(button, x + 310, y + 370, 24, "#3a2405", "center", "900");
+}
+function drawBigChart() {
+  const [x, y] = overlayPanel(760, 560);
+  text("THE GALLERY CHART", x + 380, y + 42, 30, COL.brassHi, "center", "900");
+  const pct = drawChart({ x: x + 60, y: y + 76, w: 640, h: 380 }, "");
+  text("Explored " + pct + "%  ·  amber = EXIT  ·  gold = key  ·  white ring = Pip", x + 380, y + 492, 19, COL.ink, "center", "700");
+  text("Press M to close the chart and keep walking.", x + 380, y + 524, 17, COL.dim, "center", "600");
+}
+function draw() {
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, COL.deep2); grad.addColorStop(1, COL.deep);
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
+  // decorative riveted pipe along the top
+  ctx.fillStyle = COL.copper; ctx.fillRect(0, 0, W, 7);
+  ctx.fillStyle = COL.verdigrisHi;
+  for (let x = 24; x < W; x += 64) { ctx.beginPath(); ctx.arc(x, 3.5, 2.6, 0, Math.PI * 2); ctx.fill(); }
+  drawHud();
+  drawMaze();
+  drawPanel();
+  drawBottomBar();
+  if (G.mapOpen && G.state === "playing") drawBigChart();
+  if (G.state === "title") drawTitle();
+  if (G.state === "paused") drawEndCard("PAUSED", ["The water holds its breath.", "Time " + fmtTime(G.levelTime) + "  ·  Steps " + G.steps + "  ·  Score " + G.score], "▶  RESUME  (P)");
+  if (G.state === "levelclear") drawEndCard("GALLERY CLEAR!", [
+    LEVELS[G.levelIndex].name + " drained.",
+    "Time " + fmtTime(G.levelTime) + "  ·  Steps " + G.steps + "  ·  Cogs " + G.cogsGot + "/" + G.cogsTotal,
+    "Score " + G.score + "  ·  Hearts " + G.hearts
+  ], "NEXT GALLERY  ▶");
+  if (G.state === "win") drawEndCard("THE AQUEDUCT RUNS CLEAR!", [
+    "All five galleries escaped. Pip is a legend.",
+    "Total time " + fmtTime(G.totalTime) + "  ·  Total steps " + G.totalSteps,
+    "Final score " + G.score + "  ·  Hearts left " + G.hearts
+  ], "↺  PLAY AGAIN  (Enter)");
+  if (G.state === "gameover") drawEndCard("PIP'S BOILER GAVE OUT", [
+    "The rust mites win this round.",
+    "Reached " + LEVELS[G.levelIndex].name,
+    "Score " + G.score + "  ·  Steps " + G.totalSteps
+  ], "↺  TRY AGAIN  (Enter)");
+}
+
+// ---------- deterministic screenshot staging (?shot=cover|play|map|win&seed=7) ----------
+function stageShot() {
+  const stages = {
+    cover: { level: 0, frac: 0.30, state: "title", time: 42, steps: 38, score: 300, cogs: 2, key: false },
+    play:  { level: 1, frac: 0.46, state: "playing", time: 84, steps: 87, score: 650, cogs: 3, key: false },
+    map:   { level: 2, frac: 0.66, state: "playing", time: 131, steps: 142, score: 1250, cogs: 5, key: true },
+    win:   { level: 4, frac: 0.97, state: "win", time: 96, steps: 168, score: 4850, cogs: 8, key: true }
+  };
+  const s = stages[shotMode];
+  if (!s) return false;
+  startLevel(s.level, false);
+  const { prev } = bfs(G.wall, G.cols, G.rows, 1, 1);
+  const route = pathTo(prev, 1, 1, G.exit.x, G.exit.y) || [[1, 1]];
+  const at = Math.min(route.length - 1, Math.floor(route.length * s.frac));
+  // The chart fills along the route Pip has actually walked.
+  G.explored = new Set();
+  for (let i = 0; i <= at; i++) reveal(route[i][0], route[i][1], 2);
+  const [px, py] = route[at];
+  G.player.x = px + 0.5; G.player.y = py + 0.5; G.player.cx = px; G.player.cy = py;
+  G.trail = route.slice(Math.max(0, at - 26), at + 1);
+  G.clickPath = route.slice(at + 1, at + 9);
+  G.clickTarget = G.clickPath.length ? G.clickPath[G.clickPath.length - 1] : null;
+  G.levelTime = s.time; G.totalTime = s.time * (s.level + 1);
+  G.steps = s.steps; G.totalSteps = s.steps * (s.level + 1);
+  G.score = s.score; G.hasKey = s.key; G.hearts = 3;
+  G.cogs.forEach((cog, i) => { cog.got = i < s.cogs; });
+  G.cogsGot = Math.min(s.cogs, G.cogsTotal);
+  // Park the nearest mite a few corridors ahead so the danger reads in frame.
+  if (G.mites.length) {
+    const ahead = route[Math.min(route.length - 1, at + 7)];
+    G.mites[0].x = ahead[0] + 0.5; G.mites[0].y = ahead[1] + 0.5;
+    G.mites[0].cx = ahead[0]; G.mites[0].cy = ahead[1];
+  }
+  G.mapOpen = shotMode === "map";
+  G.state = s.state;
+  G.tick = 2.4;
+  G.message = s.key ? "Brass key in hand — the sluice EXIT is open!"
+                    : "Find the brass key, then unlock the sluice EXIT.";
+  G.messageT = 99;
+  return true;
+}
+
+// ---------- main loop ----------
+if (!stageShot()) { startLevel(0, false); G.state = "title"; }
+let lastFrame = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - lastFrame) / 1000);
+  lastFrame = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
